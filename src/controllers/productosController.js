@@ -5,6 +5,8 @@ import {
   actualizarEstrategiaSchema,
 } from "../validators/productoSchema.js";
 import { ApiError, asyncHandler } from "../middleware/errorHandler.js";
+import { obtenerPromocionesVigentes, mejorPromocion } from "../services/preciosService.js";
+import { aCentavos } from "../utils/dinero.js";
 
 // POST /productos
 export const crearProducto = asyncHandler(async (req, res) => {
@@ -134,13 +136,31 @@ export const eliminarProducto = asyncHandler(async (req, res) => {
 // No expone costo_unitario, stock_minimo, proveedor_id ni estrategia_logistica.
 export const obtenerCatalogoPublico = asyncHandler(async (req, res) => {
   const { rows } = await pool.query(
-    `select id, nombre, descripcion, categoria, precio_venta, stock_actual, imagen_url
-     from productos
-     where stock_actual > 0
-     order by nombre asc`
+    `select p.id, p.nombre, p.descripcion, p.categoria, p.precio_venta::float as precio_venta,
+            p.stock_actual, p.imagen_url, p.fecha_registro,
+            (select coalesce(sum(oi.cantidad), 0)::int
+             from orden_items oi
+             join ordenes o on o.id = oi.orden_id
+             where oi.producto_id = p.id
+               and o.estado in ('procesada', 'en_envio', 'entregada')) as total_vendido
+     from productos p
+     where p.stock_actual > 0 and p.precio_venta > 0
+     order by p.nombre asc`
   );
 
-  res.json(rows);
+  const promos = await obtenerPromocionesVigentes(pool, rows.map((p) => p.id));
+
+  const catalogo = rows.map((p) => {
+    const precio = aCentavos(p.precio_venta);
+    const mejor = mejorPromocion(precio, promos.get(p.id));
+    return {
+      ...p,
+      precio_promocional: mejor ? (precio - mejor.descuento) / 100 : null,
+      promocion: mejor ? { nombre: mejor.promo.nombre, tipo: mejor.promo.tipo, valor: mejor.promo.valor } : null,
+    };
+  });
+
+  res.json(catalogo);
 });
 
 // POST /productos/verificar-stock — PUBLICA. Verifica si una lista de

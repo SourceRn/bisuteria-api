@@ -7,7 +7,11 @@ export const ETIQUETAS_ROL = {
 };
 
 export const MODULOS_POR_ROL = {
-  admin: ["inicio", "clientes", "productos", "inventario", "ordenes", "reportes", "nivel_erp", "usuarios"],
+  admin: [
+    "inicio", "clientes", "productos", "inventario", "ordenes",
+    "promociones", "impuestos", "monedero",
+    "reportes", "nivel_erp", "usuarios",
+  ],
   ventas: ["inicio", "clientes", "productos", "ordenes", "reportes", "mi_actividad"],
   logistica: ["inicio", "productos", "inventario", "ordenes", "reportes"],
 };

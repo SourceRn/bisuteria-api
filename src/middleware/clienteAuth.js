@@ -27,3 +27,19 @@ export const requireClienteAuth = asyncHandler(async (req, res, next) => {
   req.cliente = rows[0];
   next();
 });
+
+// Identifica al cliente SI hay una sesion valida, sin exigirla. Una compra de invitado
+// sigue funcionando; con sesion, la identidad sale del token y nunca de lo que mande el navegador.
+export const clienteOpcional = asyncHandler(async (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return next();
+
+  const token = authHeader.split(" ")[1];
+  const { data, error } = await supabase.auth.getUser(token);
+  if (error || !data.user) return next(); // token invalido: se trata como invitado
+
+  const { rows } = await pool.query("select * from clientes where auth_id = $1", [data.user.id]);
+  if (rows.length > 0) req.cliente = rows[0];
+
+  next();
+});

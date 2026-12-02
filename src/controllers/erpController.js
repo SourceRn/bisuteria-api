@@ -52,13 +52,13 @@ export const obtenerMetricasErp = asyncHandler(async (req, res) => {
               (select count(*)::int from ordenes where estado = 'pendiente') as ordenes_pendientes,
               (select count(*)::int from ordenes where estado = 'cancelada') as ordenes_canceladas
        from ordenes
-       where estado = 'procesada'`
+       where estado in ('procesada', 'en_envio', 'entregada')`
     ),
     pool.query(
       `select coalesce(sum(oi.cantidad), 0)::int as productos_vendidos
        from orden_items oi
        join ordenes o on o.id = oi.orden_id
-       where o.estado = 'procesada'`
+       where o.estado in ('procesada', 'en_envio', 'entregada')`
     ),
     // CRM
     pool.query(
@@ -84,14 +84,14 @@ export const obtenerMetricasErp = asyncHandler(async (req, res) => {
               date_trunc('month', now()),
               interval '1 month'
             ) as m(mes)
-       left join ordenes o on date_trunc('month', o.fecha) = m.mes and o.estado = 'procesada'
+       left join ordenes o on date_trunc('month', o.fecha) = m.mes and o.estado in ('procesada', 'en_envio', 'entregada')
        group by m.mes
        order by m.mes`
     ),
     pool.query(
       `select p.id, p.nombre, sum(oi.cantidad)::int as total_vendido
        from orden_items oi
-       join ordenes o on o.id = oi.orden_id and o.estado = 'procesada'
+       join ordenes o on o.id = oi.orden_id and o.estado in ('procesada', 'en_envio', 'entregada')
        join productos p on p.id = oi.producto_id
        group by p.id, p.nombre
        order by total_vendido desc

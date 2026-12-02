@@ -1,5 +1,6 @@
 import { Router } from "express";
 import {
+  cotizarOrden,
   crearOrdenPendiente,
   procesarOrdenEndpoint,
   procesarOrdenPublica,
@@ -8,20 +9,23 @@ import {
   actualizarEstadoOrden,
 } from "../controllers/ordenesController.js";
 import { requireAuth, requireRol } from "../middleware/auth.js";
-import { limitePublico } from "../middleware/rateLimiter.js";
+import { clienteOpcional } from "../middleware/clienteAuth.js";
+import { limitePublico, limiteLecturaPublica } from "../middleware/rateLimiter.js";
 
 const router = Router();
 
-// PUBLICA: el checkout del storefront procesa la venta completa (con limite de peticiones)
-router.post("/procesar-publica", limitePublico, procesarOrdenPublica);
+// PUBLICAS: el storefront cotiza el carrito y procesa la venta
+router.post("/cotizar", limiteLecturaPublica, cotizarOrden);
+router.post("/procesar-publica", limitePublico, clienteOpcional, procesarOrdenPublica);
 
 router.use(requireAuth);
 
-// admin pasa siempre; ventas y logistica pueden consultar, solo ventas crea y cambia estados
+// admin pasa siempre. Consultar: ventas y logistica. Crear y procesar: ventas.
+// Cambiar estado: ventas (procesada, cancelada) o logistica (en_envio, entregada), validado en el controlador.
 router.get("/", requireRol("ventas", "logistica"), listarOrdenes);
 router.post("/", requireRol("ventas"), crearOrdenPendiente);
 router.post("/procesar", requireRol("ventas"), procesarOrdenEndpoint);
 router.get("/:id", requireRol("ventas", "logistica"), obtenerOrden);
-router.put("/:id/estado", requireRol("ventas"), actualizarEstadoOrden);
+router.put("/:id/estado", requireRol("ventas", "logistica"), actualizarEstadoOrden);
 
 export default router;

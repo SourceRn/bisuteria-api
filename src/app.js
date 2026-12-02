@@ -16,6 +16,11 @@ import scmNivelRoutes from "./routes/scmNivelRoutes.js";
 import ordenesRoutes from "./routes/ordenesRoutes.js";
 import authRoutes from "./routes/authRoutes.js";
 import erpRoutes from "./routes/erpRoutes.js";
+import monederoRoutes from "./routes/monederosRoutes.js";
+import impuestosRoutes from "./routes/impuestosRoutes.js";
+import promocionesRoutes from "./routes/promocionesRoutes.js";
+import monederosRoutes from "./routes/monederosRoutes.js";
+import ticketsRoutes from "./routes/ticketsRoutes.js";
 
 export const app = express();
 
@@ -57,6 +62,11 @@ app.use("/scm", scmNivelRoutes);
 app.use("/ordenes", ordenesRoutes);
 app.use("/auth", authRoutes);
 app.use("/erp", erpRoutes);
+app.use("/monedero", monederoRoutes);
+app.use("/impuestos", impuestosRoutes);
+app.use("/promociones", promocionesRoutes);
+app.use("/monederos", monederosRoutes);
+app.use("/tickets", ticketsRoutes);
 
 // 404 para rutas no definidas
 app.use((req, res) => {

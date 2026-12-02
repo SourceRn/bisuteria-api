@@ -1,21 +1,12 @@
+import crypto from "node:crypto";
 import { registrarMovimiento, generarPedidoPushSiAplica } from "../controllers/movimientosController.js";
+import { cotizar } from "./preciosService.js";
+import { moverSaldo } from "./monederoService.js";
 import { ApiError } from "../middleware/errorHandler.js";
-
-const redondear = (n) => Math.round(n * 100) / 100;
 
 export const formatearFolio = (n) => `OR-${String(n).padStart(3, "0")}`;
 
-// Une productos repetidos y los ordena por id: asi los bloqueos de filas
-// siempre se toman en el mismo orden y dos ordenes simultaneas no se traban.
-function normalizarItems(items) {
-  const mapa = new Map();
-  for (const { producto_id, cantidad } of items) {
-    mapa.set(producto_id, (mapa.get(producto_id) || 0) + cantidad);
-  }
-  return Array.from(mapa, ([producto_id, cantidad]) => ({ producto_id, cantidad })).sort((a, b) =>
-    a.producto_id < b.producto_id ? -1 : 1
-  );
-}
+const PREFIJOS_PAGO = { tarjeta: "TRJ", paypal: "PPL", transferencia: "TRF", monedero: "MON" };
 
 async function registrarPaso(client, orden_id, paso, descripcion, usuario_id) {
   const { rows } = await client.query(
@@ -27,56 +18,88 @@ async function registrarPaso(client, orden_id, paso, descripcion, usuario_id) {
   return rows[0];
 }
 
-// Crea la orden en estado "pendiente". No toca el inventario.
-// Los precios salen de la base de datos, nunca de lo que mande el navegador.
-export async function crearOrden(client, { cliente_id, usuario_id, origen, items }, pasos = []) {
+// Crea la orden en "pendiente". No toca inventario ni cobra.
+// Precios, descuentos e IVA salen de la base de datos (cotizar), nunca del navegador.
+export async function crearOrden(
+  client,
+  { cliente_id, usuario_id, origen, items, metodo_pago, direccion_envio, clave_idempotencia },
+  pasos = []
+) {
   const clienteRes = await client.query("select id from clientes where id = $1", [cliente_id]);
   if (clienteRes.rows.length === 0) throw new ApiError(404, "El cliente indicado no existe");
 
-  const normalizados = normalizarItems(items);
-
-  const prodRes = await client.query(
-    "select id, nombre, precio_venta from productos where id = any($1::uuid[])",
-    [normalizados.map((i) => i.producto_id)]
-  );
-  const porId = new Map(prodRes.rows.map((p) => [p.id, p]));
-
-  if (normalizados.some((i) => !porId.has(i.producto_id))) {
-    throw new ApiError(404, "Uno o mas productos ya no existen");
-  }
-
-  const lineas = normalizados.map((i) => {
-    const precio = Number(porId.get(i.producto_id).precio_venta);
-    return { ...i, precio_unitario: precio, subtotal: redondear(precio * i.cantidad) };
-  });
-  const total = redondear(lineas.reduce((acc, l) => acc + l.subtotal, 0));
+  const cot = await cotizar(client, items);
 
   const ordenRes = await client.query(
-    `insert into ordenes (cliente_id, usuario_id, origen, estado, total)
-     values ($1, $2, $3, 'pendiente', $4)
+    `insert into ordenes
+       (cliente_id, usuario_id, origen, estado, subtotal, descuento, impuestos, impuestos_detalle,
+        total, metodo_pago, direccion_envio, clave_idempotencia)
+     values ($1, $2, $3, 'pendiente', $4, $5, $6, $7, $8, $9, $10, $11)
      returning *`,
-    [cliente_id, usuario_id || null, origen, total]
+    [
+      cliente_id,
+      usuario_id || null,
+      origen,
+      cot.subtotal,
+      cot.descuento,
+      cot.total_impuestos,
+      JSON.stringify(cot.impuestos),
+      cot.total,
+      metodo_pago || null,
+      direccion_envio ? JSON.stringify(direccion_envio) : null,
+      clave_idempotencia || null,
+    ]
   );
   const orden = ordenRes.rows[0];
 
-  for (const l of lineas) {
+  for (const l of cot.lineas) {
     await client.query(
-      `insert into orden_items (orden_id, producto_id, cantidad, precio_unitario, subtotal)
-       values ($1, $2, $3, $4, $5)`,
-      [orden.id, l.producto_id, l.cantidad, l.precio_unitario, l.subtotal]
+      `insert into orden_items (orden_id, producto_id, cantidad, precio_unitario, descuento, promocion_nombre, subtotal)
+       values ($1, $2, $3, $4, $5, $6, $7)`,
+      [orden.id, l.producto_id, l.cantidad, l.precio_unitario, l.descuento, l.promocion?.nombre || null, l.subtotal]
     );
   }
 
   pasos.push(
-    await registrarPaso(client, orden.id, "Creando orden", `Orden con ${lineas.length} producto(s), total $${total}`, usuario_id)
+    await registrarPaso(client, orden.id, "Creando orden", `Orden con ${cot.lineas.length} producto(s), total $${cot.total}`, usuario_id)
   );
 
   return { ...orden, total: Number(orden.total), folio_texto: formatearFolio(orden.folio) };
 }
 
-// Procesa una orden pendiente: valida stock, descuenta inventario (con regla PUSH),
-// guarda el historial en el CRM y la marca como procesada. Todo dentro de la
-// transaccion que abre quien la llama: si algo falla, no queda nada a medias.
+// Registra el pago de la orden. Con monedero, descuenta el saldo (falla si no alcanza).
+// tarjeta / paypal / transferencia son simulados: se aprueban y guardan una referencia.
+async function registrarPago(client, orden, usuario_id) {
+  const folio = formatearFolio(orden.folio);
+  const monto = Number(orden.total);
+  let saldo = null;
+
+  if (orden.metodo_pago === "monedero" && monto > 0) {
+    const r = await moverSaldo(client, orden.cliente_id, {
+      tipo: "pago",
+      monto: -monto,
+      descripcion: `Pago de la orden ${folio}`,
+      orden_id: orden.id,
+      usuario_id,
+    });
+    saldo = r.saldo;
+  }
+
+  const referencia = `${PREFIJOS_PAGO[orden.metodo_pago]}-${folio.slice(3)}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+
+  const { rows } = await client.query(
+    `insert into pagos (orden_id, metodo, monto, estado, referencia)
+     values ($1, $2, $3, 'aprobado', $4)
+     returning metodo, monto::float as monto, estado, referencia, fecha`,
+    [orden.id, orden.metodo_pago, monto, referencia]
+  );
+
+  return { pago: rows[0], saldo };
+}
+
+// Procesa una orden pendiente: valida stock, cobra, descuenta inventario (con regla PUSH),
+// guarda el historial en el CRM y la marca como procesada. Todo dentro de la transaccion
+// que abre quien la llama: si algo falla, no queda nada a medias.
 export async function procesarOrden(client, { orden_id, usuario_id }, pasos = []) {
   const ordenRes = await client.query("select * from ordenes where id = $1 for update", [orden_id]);
   if (ordenRes.rows.length === 0) throw new ApiError(404, "Orden no encontrada");
@@ -109,7 +132,19 @@ export async function procesarOrden(client, { orden_id, usuario_id }, pasos = []
   }
   pasos.push(await registrarPaso(client, orden_id, "Validando stock", "Existencias suficientes para todos los productos", usuario_id));
 
-  // 2. Inventario: una salida por producto; si deja un PUSH en su minimo, se genera la reposicion
+  // 2. Cobro (solo si la orden trae metodo de pago)
+  let pago = null;
+  let saldoMonedero = null;
+  if (orden.metodo_pago) {
+    const r = await registrarPago(client, orden, usuario_id);
+    pago = r.pago;
+    saldoMonedero = r.saldo;
+    pasos.push(
+      await registrarPaso(client, orden_id, "Registrando pago", `Pago aprobado con ${orden.metodo_pago} (ref. ${pago.referencia})`, usuario_id)
+    );
+  }
+
+  // 3. Inventario: una salida por producto; si deja un PUSH en su minimo, se genera la reposicion
   const reposiciones = [];
   for (const item of items) {
     const { producto, stockNuevo } = await registrarMovimiento(client, {
@@ -133,8 +168,10 @@ export async function procesarOrden(client, { orden_id, usuario_id }, pasos = []
     )
   );
 
-  // 3. Historial en el CRM (asi "Pedidos" y "Mis pedidos" siguen funcionando igual)
-  const descripcion = `${items.map((i) => `${i.cantidad}x ${i.nombre}`).join(", ")} — Total: $${Number(orden.total)} (${folio})`;
+  // 4. Historial en el CRM
+  const descripcion =
+    `${items.map((i) => `${i.cantidad}x ${i.nombre}`).join(", ")} — Total: $${Number(orden.total)} (${folio})` +
+    (orden.metodo_pago ? ` · Pago: ${orden.metodo_pago}` : "");
   await client.query(
     `insert into interacciones (cliente_id, usuario_id, tipo, descripcion)
      values ($1, $2, 'Pedido', $3)`,
@@ -142,7 +179,7 @@ export async function procesarOrden(client, { orden_id, usuario_id }, pasos = []
   );
   pasos.push(await registrarPaso(client, orden_id, "Guardando historial", "Interaccion registrada en el historial del cliente (CRM)", usuario_id));
 
-  // 4. Cierre
+  // 5. Cierre
   const finalRes = await client.query("update ordenes set estado = 'procesada' where id = $1 returning *", [orden_id]);
   pasos.push(await registrarPaso(client, orden_id, "Finalizando operación", `Orden ${folio} procesada`, usuario_id));
 
@@ -150,27 +187,44 @@ export async function procesarOrden(client, { orden_id, usuario_id }, pasos = []
     orden: { ...finalRes.rows[0], total: Number(finalRes.rows[0].total), folio_texto: folio },
     pasos,
     reposiciones_generadas: reposiciones,
+    pago,
+    saldo_monedero: saldoMonedero,
   };
 }
 
 // Crea y procesa en un solo paso (lo usan el asistente del ERP y el checkout del storefront)
-export async function crearYProcesarOrden(client, { cliente_id, usuario_id, origen, items }) {
+export async function crearYProcesarOrden(client, datos) {
   const pasos = [];
-  const orden = await crearOrden(client, { cliente_id, usuario_id, origen, items }, pasos);
-  return procesarOrden(client, { orden_id: orden.id, usuario_id }, pasos);
+  const orden = await crearOrden(client, datos, pasos);
+  return procesarOrden(client, { orden_id: orden.id, usuario_id: datos.usuario_id }, pasos);
 }
 
-// Cancela una orden. Si ya estaba procesada, devuelve las existencias con entradas
-// de tipo "ajuste" y cancela las reposiciones automaticas (PUSH) que dejaron de hacer falta.
+// procesada -> en_envio -> entregada
+export async function avanzarEnvio(client, orden, estado, usuario_id) {
+  const folio = formatearFolio(orden.folio);
+  const { rows } = await client.query("update ordenes set estado = $1 where id = $2 returning *", [estado, orden.id]);
+
+  const paso =
+    estado === "en_envio"
+      ? await registrarPaso(client, orden.id, "Orden en envío", `Orden ${folio} enviada al cliente`, usuario_id)
+      : await registrarPaso(client, orden.id, "Orden entregada", `Orden ${folio} entregada al cliente`, usuario_id);
+
+  return { orden: { ...rows[0], total: Number(rows[0].total), folio_texto: folio }, pasos: [paso] };
+}
+
+// Cancela una orden. Si ya estaba cobrada (procesada o en envio): devuelve las existencias
+// con entradas de "ajuste", cancela las reposiciones PUSH que dejaron de hacer falta y reembolsa el pago.
 export async function cancelarOrden(client, orden, usuario_id) {
   if (orden.estado === "cancelada") throw new ApiError(400, "La orden ya esta cancelada");
+  if (orden.estado === "entregada") throw new ApiError(400, "No se puede cancelar una orden ya entregada");
 
   const pasos = [];
   const folio = formatearFolio(orden.folio);
   let reposicionesCanceladas = [];
   let reposicionesEnProceso = [];
+  let reembolso = null;
 
-  if (orden.estado === "procesada") {
+  if (orden.estado === "procesada" || orden.estado === "en_envio") {
     const itemsRes = await client.query(
       "select producto_id, cantidad from orden_items where orden_id = $1 order by producto_id",
       [orden.id]
@@ -188,11 +242,10 @@ export async function cancelarOrden(client, orden, usuario_id) {
 
     const productoIds = itemsRes.rows.map((i) => i.producto_id);
 
-    // Con el stock restituido, las reposiciones automaticas pendientes de estos
-    // productos que ya quedaron por encima del minimo dejan de ser necesarias.
+    // Con el stock restituido, las reposiciones automaticas pendientes que quedaron por encima del minimo sobran
     const canceladas = await client.query(
       `update pedidos_scm p
-       set estado = 'cancelado',
+       set estado = 'cancelada',
            notas = coalesce(p.notas || ' | ', '') || $2
        from productos pr
        where pr.id = p.producto_id
@@ -206,7 +259,6 @@ export async function cancelarOrden(client, orden, usuario_id) {
     );
     reposicionesCanceladas = canceladas.rows;
 
-    // Las "en_proceso" no se cancelan solas: solo se reportan
     const enProceso = await client.query(
       `select p.id, p.cantidad, pr.nombre as producto_nombre
        from pedidos_scm p
@@ -232,6 +284,32 @@ export async function cancelarOrden(client, orden, usuario_id) {
       );
     }
 
+    // Reembolso del pago
+    const pagoRes = await client.query(
+      "select id, metodo, monto from pagos where orden_id = $1 and estado = 'aprobado' for update",
+      [orden.id]
+    );
+    if (pagoRes.rows.length > 0) {
+      const pago = pagoRes.rows[0];
+      const monto = Number(pago.monto);
+      let saldo = null;
+
+      if (pago.metodo === "monedero" && monto > 0) {
+        const r = await moverSaldo(client, orden.cliente_id, {
+          tipo: "reembolso",
+          monto,
+          descripcion: `Reembolso de la orden ${folio}`,
+          orden_id: orden.id,
+          usuario_id,
+        });
+        saldo = r.saldo;
+      }
+
+      await client.query("update pagos set estado = 'reembolsado' where id = $1", [pago.id]);
+      reembolso = { metodo: pago.metodo, monto, saldo_monedero: saldo };
+      pasos.push(await registrarPaso(client, orden.id, "Reembolsando pago", `Pago de $${monto} reembolsado (${pago.metodo})`, usuario_id));
+    }
+
     await client.query(
       `insert into interacciones (cliente_id, usuario_id, tipo, descripcion)
        values ($1, $2, 'Otro', $3)`,
@@ -247,5 +325,6 @@ export async function cancelarOrden(client, orden, usuario_id) {
     pasos,
     reposiciones_canceladas: reposicionesCanceladas,
     reposiciones_en_proceso: reposicionesEnProceso,
+    reembolso,
   };
 }

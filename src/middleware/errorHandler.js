@@ -41,6 +41,11 @@ export function errorHandler(err, req, res, next) {
     return res.status(400).json({ error: "Identificador invalido" });
   }
 
+  // Una restriccion CHECK de la base de datos (por ejemplo, un valor fuera de rango)
+  if (err.code === "23514") {
+    return res.status(400).json({ error: "Alguno de los valores enviados no es valido." });
+  }
+
   // Nuestros errores controlados (ApiError)
   if (err.statusCode) {
     return res.status(err.statusCode).json({ error: err.message });
