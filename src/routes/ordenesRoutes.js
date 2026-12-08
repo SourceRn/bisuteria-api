@@ -22,10 +22,10 @@ router.use(requireAuth);
 
 // admin pasa siempre. Consultar: ventas y logistica. Crear y procesar: ventas.
 // Cambiar estado: ventas (procesada, cancelada) o logistica (en_envio, entregada), validado en el controlador.
-router.get("/", requireRol("ventas", "logistica"), listarOrdenes);
+router.get("/", requireRol("ventas", "logistica", "soporte"), listarOrdenes);
 router.post("/", requireRol("ventas"), crearOrdenPendiente);
 router.post("/procesar", requireRol("ventas"), procesarOrdenEndpoint);
-router.get("/:id", requireRol("ventas", "logistica"), obtenerOrden);
+router.get("/:id", requireRol("ventas", "logistica", "soporte"), obtenerOrden);
 router.put("/:id/estado", requireRol("ventas", "logistica"), actualizarEstadoOrden);
 
 export default router;
